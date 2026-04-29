@@ -39,11 +39,12 @@
 #define HEART_RATE_MIN_VALID_BPM            35.0f
 #define HEART_RATE_MAX_VALID_BPM            180.0f
 #define HEART_RATE_AVERAGE_WINDOW           5U
-#define HEART_RATE_MIN_STABLE_BEATS         2U
-#define HEART_RATE_STABLE_BPM_JUMP_MAX      22.0f
-#define HEART_RATE_STABLE_BPM_OUTLIER_MAX   30.0f
+#define HEART_RATE_MIN_STABLE_BEATS         3U
+#define HEART_RATE_STABLE_BPM_JUMP_MAX      16.0f
+#define HEART_RATE_STABLE_BPM_OUTLIER_MAX   24.0f
 #define HEART_RATE_READY_HOLD_US            3000000LL
-#define HEART_RATE_READY_HOLD_CONFIDENCE    40U
+#define HEART_RATE_READY_CONFIDENCE         65U
+#define HEART_RATE_READY_HOLD_CONFIDENCE    55U
 #define HEART_RATE_LOG_INTERVAL_MS          1000U
 
 static const char *TAG = "heart_rate_service";
@@ -113,8 +114,12 @@ static void heart_rate_service_reset_detection_state(void)
 
 static void heart_rate_service_update_average_bpm(float bpm, heart_rate_service_data_t *data)
 {
+    float sorted_bpm[HEART_RATE_AVERAGE_WINDOW] = { 0 };
     float average_sum = 0.0f;
+    size_t average_start = 0U;
+    size_t average_end = 0U;
     size_t index = 0U;
+    size_t sort_index = 0U;
 
     if (data == NULL) {
         return;
@@ -127,10 +132,30 @@ static void heart_rate_service_update_average_bpm(float bpm, heart_rate_service_
     }
 
     for (index = 0U; index < s_bpm_history_count; index++) {
-        average_sum += s_bpm_history[index];
+        sorted_bpm[index] = s_bpm_history[index];
     }
 
-    data->average_bpm = average_sum / (float)s_bpm_history_count;
+    for (index = 1U; index < s_bpm_history_count; index++) {
+        float value = sorted_bpm[index];
+        sort_index = index;
+        while ((sort_index > 0U) && (sorted_bpm[sort_index - 1U] > value)) {
+            sorted_bpm[sort_index] = sorted_bpm[sort_index - 1U];
+            sort_index--;
+        }
+        sorted_bpm[sort_index] = value;
+    }
+
+    average_end = s_bpm_history_count;
+    if (s_bpm_history_count >= HEART_RATE_AVERAGE_WINDOW) {
+        average_start = 1U;
+        average_end = HEART_RATE_AVERAGE_WINDOW - 1U;
+    }
+
+    for (index = average_start; index < average_end; index++) {
+        average_sum += sorted_bpm[index];
+    }
+
+    data->average_bpm = average_sum / (float)(average_end - average_start);
 }
 
 static heart_rate_signal_quality_t heart_rate_service_evaluate_signal_quality(uint32_t ir_span, uint32_t ir_delta)
@@ -192,13 +217,15 @@ static bool heart_rate_service_is_measurement_ready(
     bool finger_present,
     bool has_heart_rate,
     uint8_t stable_beat_count,
-    heart_rate_signal_quality_t signal_quality)
+    heart_rate_signal_quality_t signal_quality,
+    uint8_t confidence_percent)
 {
     return finger_present &&
         has_heart_rate &&
         (s_stable_bpm > 0.0f) &&
         (stable_beat_count >= HEART_RATE_MIN_STABLE_BEATS) &&
-        (signal_quality >= HEART_RATE_SIGNAL_QUALITY_WEAK);
+        (signal_quality >= HEART_RATE_SIGNAL_QUALITY_FAIR) &&
+        (confidence_percent >= HEART_RATE_READY_CONFIDENCE);
 }
 
 static bool heart_rate_service_can_hold_ready_state(const heart_rate_service_data_t *data)
@@ -209,8 +236,9 @@ static bool heart_rate_service_can_hold_ready_state(const heart_rate_service_dat
         (s_stable_bpm <= 0.0f) ||
         (s_last_ready_timestamp_us <= 0) ||
         (data->sample_timestamp_us <= 0) ||
+        (data->stable_beat_count < HEART_RATE_MIN_STABLE_BEATS) ||
         (data->confidence_percent < HEART_RATE_READY_HOLD_CONFIDENCE) ||
-        (data->signal_quality < HEART_RATE_SIGNAL_QUALITY_WEAK)) {
+        (data->signal_quality < HEART_RATE_SIGNAL_QUALITY_FAIR)) {
         return false;
     }
 
@@ -521,16 +549,17 @@ static void heart_rate_service_process_sample(const max30102_driver_sample_t *sa
 
     data.stable_beat_count = s_stable_beat_count;
     data.signal_quality = heart_rate_service_evaluate_signal_quality(ir_span, data.ir_delta);
-    data.is_measurement_ready = heart_rate_service_is_measurement_ready(
-        data.finger_present,
-        data.has_heart_rate,
-        data.stable_beat_count,
-        data.signal_quality);
     data.confidence_percent = heart_rate_service_calculate_confidence_percent(
         ir_span,
         data.ir_delta,
         data.stable_beat_count,
         data.has_heart_rate);
+    data.is_measurement_ready = heart_rate_service_is_measurement_ready(
+        data.finger_present,
+        data.has_heart_rate,
+        data.stable_beat_count,
+        data.signal_quality,
+        data.confidence_percent);
 
     if (data.is_measurement_ready) {
         s_last_ready_timestamp_us = data.sample_timestamp_us;

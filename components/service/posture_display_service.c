@@ -20,9 +20,10 @@
 #define POSTURE_DISPLAY_LINE_COUNT          1U
 #define POSTURE_DISPLAY_LINE_BUFFER_SIZE    16U
 #define POSTURE_DISPLAY_VALUE_X             24U
-#define POSTURE_DISPLAY_HEART_RATE_STALE_US 1000000LL
-#define POSTURE_DISPLAY_SENSOR_STALE_US     1500000LL
-#define POSTURE_DISPLAY_RESULT_HOLD_US      1000000LL
+#define POSTURE_DISPLAY_HEART_RATE_STALE_US 5000000LL
+#define POSTURE_DISPLAY_SENSOR_STALE_US     5000000LL
+#define POSTURE_DISPLAY_RESULT_HOLD_US      5000000LL
+#define POSTURE_DISPLAY_MIN_CONFIDENCE      55U
 
 static const char *TAG = "posture_display";
 
@@ -48,7 +49,9 @@ static bool posture_display_service_is_heart_rate_fresh(const heart_rate_service
     if ((heart_rate_data == NULL) ||
         !heart_rate_data->finger_present ||
         !heart_rate_data->has_heart_rate ||
-        !heart_rate_data->is_measurement_ready ||
+        (heart_rate_data->stable_bpm <= 0.0f) ||
+        (heart_rate_data->signal_quality < HEART_RATE_SIGNAL_QUALITY_FAIR) ||
+        (heart_rate_data->confidence_percent < POSTURE_DISPLAY_MIN_CONFIDENCE) ||
         (heart_rate_data->sample_timestamp_us <= 0)) {
         return false;
     }
@@ -62,7 +65,10 @@ static bool posture_display_service_is_heart_rate_collecting(const heart_rate_se
         return false;
     }
 
-    return heart_rate_data->finger_present && !heart_rate_data->is_measurement_ready;
+    return heart_rate_data->finger_present &&
+        ((heart_rate_data->stable_bpm <= 0.0f) ||
+         (heart_rate_data->signal_quality < HEART_RATE_SIGNAL_QUALITY_FAIR) ||
+         (heart_rate_data->confidence_percent < POSTURE_DISPLAY_MIN_CONFIDENCE));
 }
 
 static bool posture_display_service_can_show_last_result(const heart_rate_service_data_t *heart_rate_data)
@@ -85,6 +91,10 @@ static bool posture_display_service_can_show_last_result(const heart_rate_servic
     }
 
     if (heart_rate_data->signal_quality < HEART_RATE_SIGNAL_QUALITY_FAIR) {
+        return false;
+    }
+
+    if (heart_rate_data->confidence_percent < POSTURE_DISPLAY_MIN_CONFIDENCE) {
         return false;
     }
 
@@ -141,6 +151,7 @@ static void posture_display_service_cache_lines(
     }
 
     s_has_rendered_content = true;
+    ESP_LOGI(TAG, "OLED line: %s", lines[0]);
 }
 
 static esp_err_t posture_display_service_update_screen(
