@@ -19,6 +19,7 @@
 # Build artifacts and directories
 **/build/
 build/
+generated_audio/
 *.o
 *.a
 *.out

@@ -49,6 +49,7 @@
 
 static const char *TAG = "heart_rate_service";
 
+/* MAX30102 的 I2C 参数来自 board_config.h，便于后续换引脚时只改板级配置。 */
 static const max30102_driver_config_t s_max30102_driver_config = {
     .i2c_port = BOARD_MAX30102_I2C_PORT,
     .scl_gpio = BOARD_MAX30102_I2C_SCL_GPIO,
@@ -58,6 +59,10 @@ static const max30102_driver_config_t s_max30102_driver_config = {
     .device_address = BOARD_MAX30102_I2C_ADDRESS,
 };
 
+/*
+ * 心率算法在后台任务中运行，显示服务会读取最新结果。
+ * 因此这里也用临界区保护共享缓存。
+ */
 static heart_rate_service_data_t s_latest_heart_rate_data;
 static portMUX_TYPE s_heart_rate_data_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_is_initialized = false;
@@ -90,6 +95,7 @@ static int64_t s_last_ready_timestamp_us = 0;
 
 static void heart_rate_service_reset_detection_state(void)
 {
+    /* 手指移开、信号中断或重新开始测量时，要清空滤波和峰值检测状态。 */
     s_filter_initialized = false;
     s_dc_estimate = 0.0f;
     s_filtered_signal = 0.0f;
@@ -125,6 +131,10 @@ static void heart_rate_service_update_average_bpm(float bpm, heart_rate_service_
         return;
     }
 
+    /*
+     * 使用一个小窗口保存最近几次 BPM，并在窗口满时去掉最高/最低值再平均。
+     * 这能减少单次误检峰值带来的显示跳动。
+     */
     s_bpm_history[s_bpm_history_index] = bpm;
     s_bpm_history_index = (s_bpm_history_index + 1U) % HEART_RATE_AVERAGE_WINDOW;
     if (s_bpm_history_count < HEART_RATE_AVERAGE_WINDOW) {
@@ -160,6 +170,7 @@ static void heart_rate_service_update_average_bpm(float bpm, heart_rate_service_
 
 static heart_rate_signal_quality_t heart_rate_service_evaluate_signal_quality(uint32_t ir_span, uint32_t ir_delta)
 {
+    /* 信号质量主要看波形是否有足够起伏，以及是否明显高于环境光基线。 */
     if ((ir_span < HEART_RATE_MIN_WAVEFORM_SPAN) || (ir_delta < HEART_RATE_AMBIENT_IR_DELTA)) {
         return HEART_RATE_SIGNAL_QUALITY_NONE;
     }
@@ -364,6 +375,10 @@ static void heart_rate_service_process_sample(const max30102_driver_sample_t *sa
         return;
     }
 
+    /*
+     * MAX30102 每个采样包含 red/ir。这里主要用 IR 做手指检测和心跳峰值检测。
+     * red 目前缓存下来，后续可以用于血氧算法。
+     */
     heart_rate_service_push_ir_value(sample->ir_value);
     ir_span = heart_rate_service_get_recent_ir_span();
     heart_rate_service_update_ambient_baseline(sample->ir_value, ir_span);
@@ -375,6 +390,10 @@ static void heart_rate_service_process_sample(const max30102_driver_sample_t *sa
     data.ir_delta = ir_delta;
     data.sample_timestamp_us = sample->timestamp_us;
 
+    /*
+     * 手指检测不是只看绝对 IR 值，还结合相对环境光的变化和窗口内波形起伏。
+     * 这样可以降低环境光变化导致的误判。
+     */
     finger_candidate =
         (sample->ir_value >= HEART_RATE_FINGER_IR_THRESHOLD) &&
         ((ir_delta >= HEART_RATE_FINGER_ENTER_DELTA) ||
@@ -440,6 +459,7 @@ static void heart_rate_service_process_sample(const max30102_driver_sample_t *sa
     s_low_signal_sample_count = 0U;
 
     if (!s_filter_initialized) {
+        /* 第一次开始测量时初始化 DC 估计和滤波状态。 */
         heart_rate_service_reset_detection_state();
         s_filter_initialized = true;
         s_dc_estimate = (float)sample->ir_value;
@@ -479,6 +499,10 @@ static void heart_rate_service_process_sample(const max30102_driver_sample_t *sa
         s_last_ready_timestamp_us = 0;
     }
 
+    /*
+     * 简单峰值检测：previous_signal_1 比左右两侧都高，并且超过动态阈值。
+     * 两个相邻峰值的时间间隔换算成 BPM。
+     */
     if ((data.signal_quality >= HEART_RATE_SIGNAL_QUALITY_WEAK) &&
         (s_previous_signal_1_timestamp_us > 0) &&
         (s_previous_signal_2_timestamp_us > 0) &&
@@ -587,6 +611,10 @@ static void heart_rate_service_task(void *pv_parameters)
         max30102_driver_sample_t samples[HEART_RATE_MAX_SAMPLES_PER_READ] = { 0 };
         size_t sample_count = 0U;
         size_t index = 0U;
+        /*
+         * 后台任务周期性从 MAX30102 FIFO 取一批样本。
+         * FIFO 可能一次有多条数据，所以这里按 sample_count 逐条处理。
+         */
         esp_err_t ret = max30102_driver_read_samples(samples, HEART_RATE_MAX_SAMPLES_PER_READ, &sample_count);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "max30102_driver_read_samples failed: %s", esp_err_to_name(ret));
@@ -677,6 +705,7 @@ esp_err_t heart_rate_service_start(void)
         return ESP_OK;
     }
 
+    /* 创建心率后台任务，任务内会持续采样和更新 s_latest_heart_rate_data。 */
     task_created = xTaskCreate(
         heart_rate_service_task,
         HEART_RATE_TASK_NAME,
@@ -700,6 +729,7 @@ esp_err_t heart_rate_service_get_data(heart_rate_service_data_t *data)
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* 显示服务等其他模块通过这个函数拿最新心率结果。 */
     taskENTER_CRITICAL(&s_heart_rate_data_lock);
     *data = s_latest_heart_rate_data;
     taskEXIT_CRITICAL(&s_heart_rate_data_lock);

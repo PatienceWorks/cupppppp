@@ -1,7 +1,7 @@
 # cupppppp
 
 ESP32-S3 smart cup holder project with posture control, MAX30102 heart-rate sensing,
-SSD1306 OLED display, and JY61P posture sensor support.
+ST7735 128x160 SPI TFT display, and JY61P posture sensor support.
 
 ## Build
 

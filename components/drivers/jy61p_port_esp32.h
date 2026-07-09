@@ -8,6 +8,12 @@
 #include "driver/uart.h"
 #include "esp_err.h"
 
+/*
+ * port 层是 JY61P 驱动和 ESP-IDF UART API 之间的适配层。
+ *
+ * 如果以后把代码移植到别的平台，只需要重写这一层；
+ * 上面的 jy61p_driver.c 和 jy61p_protocol.c 可以基本不动。
+ */
 typedef struct {
     uart_port_t uart_port;
     gpio_num_t tx_gpio;

@@ -6,7 +6,7 @@
 #include "board_config.h"
 #include "heart_rate_service.h"
 #include "posture_service.h"
-#include "ssd1306_oled_driver.h"
+#include "st7735_tft_driver.h"
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -27,14 +27,25 @@
 
 static const char *TAG = "posture_display";
 
-static const ssd1306_oled_driver_config_t s_oled_driver_config = {
-    .i2c_port = BOARD_OLED_I2C_PORT,
-    .scl_gpio = BOARD_OLED_I2C_SCL_GPIO,
-    .sda_gpio = BOARD_OLED_I2C_SDA_GPIO,
-    .clock_hz = BOARD_OLED_I2C_CLOCK_HZ,
-    .device_address = BOARD_OLED_I2C_ADDRESS,
-    .width = BOARD_OLED_WIDTH,
-    .height = BOARD_OLED_HEIGHT,
+/*
+ * TFT 驱动配置同样来自 board_config.h。
+ * 这里的 service 不关心 SPI 细节，只调用 clear/draw/refresh 这类显示接口。
+ */
+static const st7735_tft_driver_config_t s_tft_driver_config = {
+    .spi_host = BOARD_TFT_SPI_HOST,
+    .sclk_gpio = BOARD_TFT_SPI_SCLK_GPIO,
+    .mosi_gpio = BOARD_TFT_SPI_MOSI_GPIO,
+    .cs_gpio = BOARD_TFT_SPI_CS_GPIO,
+    .dc_gpio = BOARD_TFT_DC_GPIO,
+    .rst_gpio = BOARD_TFT_RST_GPIO,
+    .bl_gpio = BOARD_TFT_BL_GPIO,
+    .clock_hz = BOARD_TFT_SPI_CLOCK_HZ,
+    .width = BOARD_TFT_WIDTH,
+    .height = BOARD_TFT_HEIGHT,
+    .x_offset = BOARD_TFT_X_OFFSET,
+    .y_offset = BOARD_TFT_Y_OFFSET,
+    .madctl = BOARD_TFT_MADCTL,
+    .backlight_active_level = BOARD_TFT_BACKLIGHT_ACTIVE_LEVEL,
 };
 
 static bool s_is_initialized = false;
@@ -46,6 +57,7 @@ static int64_t s_last_stable_bpm_timestamp_us = 0;
 
 static bool posture_display_service_is_heart_rate_fresh(const heart_rate_service_data_t *heart_rate_data)
 {
+    /* 只有手指在、心率有效、信号质量和置信度足够时，才直接显示新结果。 */
     if ((heart_rate_data == NULL) ||
         !heart_rate_data->finger_present ||
         !heart_rate_data->has_heart_rate ||
@@ -73,6 +85,10 @@ static bool posture_display_service_is_heart_rate_collecting(const heart_rate_se
 
 static bool posture_display_service_can_show_last_result(const heart_rate_service_data_t *heart_rate_data)
 {
+    /*
+     * 传感器短暂波动时，不立刻把屏幕清成 WAIT。
+     * 只要还在允许的保持时间内，就继续显示上一份稳定 BPM。
+     */
     if ((heart_rate_data == NULL) ||
         !heart_rate_data->finger_present ||
         !heart_rate_data->has_heart_rate ||
@@ -106,13 +122,17 @@ static esp_err_t posture_display_service_render_lines(const char lines[POSTURE_D
     static const uint8_t s_pages[POSTURE_DISPLAY_LINE_COUNT] = { 3U };
     uint32_t index = 0U;
 
-    ESP_ERROR_CHECK(ssd1306_oled_driver_clear());
+    /*
+     * 当前显示内容很简单：清屏后把一行字符串画到固定位置，再刷新整屏。
+     * 后续如果页面复杂，可以把这里升级成多区域局部刷新。
+     */
+    ESP_ERROR_CHECK(st7735_tft_driver_clear());
 
     for (index = 0U; index < POSTURE_DISPLAY_LINE_COUNT; index++) {
-        ESP_ERROR_CHECK(ssd1306_oled_driver_draw_string(POSTURE_DISPLAY_VALUE_X, s_pages[index], lines[index]));
+        ESP_ERROR_CHECK(st7735_tft_driver_draw_string(POSTURE_DISPLAY_VALUE_X, s_pages[index], lines[index]));
     }
 
-    ESP_ERROR_CHECK(ssd1306_oled_driver_refresh());
+    ESP_ERROR_CHECK(st7735_tft_driver_refresh());
     return ESP_OK;
 }
 
@@ -151,12 +171,13 @@ static void posture_display_service_cache_lines(
     }
 
     s_has_rendered_content = true;
-    ESP_LOGI(TAG, "OLED line: %s", lines[0]);
+    ESP_LOGI(TAG, "TFT line: %s", lines[0]);
 }
 
 static esp_err_t posture_display_service_update_screen(
     const char lines[POSTURE_DISPLAY_LINE_COUNT][POSTURE_DISPLAY_LINE_BUFFER_SIZE])
 {
+    /* 内容没变化时不刷新屏幕，减少 SPI 传输和闪烁。 */
     if (!posture_display_service_lines_changed(lines)) {
         return ESP_OK;
     }
@@ -210,6 +231,10 @@ static void posture_display_service_task(void *pv_parameters)
         heart_rate_service_data_t heart_rate_data = { 0 };
         esp_err_t heart_rate_ret = heart_rate_service_get_data(&heart_rate_data);
 
+        /*
+         * 显示任务不直接读取传感器，而是读取 heart_rate_service 的缓存结果。
+         * 这样显示刷新和心率采样可以用不同频率运行。
+         */
         posture_display_service_format_waiting_lines(display_lines);
         if (heart_rate_ret == ESP_OK) {
             posture_display_service_format_heart_rate_line(&heart_rate_data, display_lines);
@@ -230,15 +255,15 @@ esp_err_t posture_display_service_init(void)
         return ESP_OK;
     }
 
-    ret = ssd1306_oled_driver_init(&s_oled_driver_config);
+    ret = st7735_tft_driver_init(&s_tft_driver_config);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "ssd1306_oled_driver_init failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "st7735_tft_driver_init failed: %s", esp_err_to_name(ret));
         return ret;
     }
 
-    ret = ssd1306_oled_driver_clear();
+    ret = st7735_tft_driver_clear();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "ssd1306_oled_driver_clear failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "st7735_tft_driver_clear failed: %s", esp_err_to_name(ret));
         return ret;
     }
 
@@ -276,6 +301,7 @@ esp_err_t posture_display_service_start(void)
         return ESP_OK;
     }
 
+    /* 创建显示后台任务，周期性把最新心率状态刷到 TFT。 */
     task_created = xTaskCreate(
         posture_display_service_task,
         POSTURE_DISPLAY_TASK_NAME,

@@ -6,6 +6,11 @@
 #include "driver/mcpwm_prelude.h"
 #include "esp_log.h"
 
+/*
+ * 旧版直连舵机实现。
+ * 当前新硬件使用 PCA9685A，所以这个文件不应该再占用新板 GPIO；
+ * 它保留给学习 ESP32-S3 MCPWM 或临时直连调试使用。
+ */
 static const char *TAG = "servo_driver";
 
 static servo_driver_config_t s_servo_config;
@@ -17,6 +22,7 @@ static mcpwm_cmpr_handle_t s_comparator = NULL;
 
 static uint32_t servo_driver_angle_to_pulse_us(uint32_t angle_deg)
 {
+    /* 舵机常见控制方式：20ms 周期内，高电平 1ms~2ms 对应 0~180 度。 */
     if (angle_deg > s_servo_config.max_angle_deg) {
         angle_deg = s_servo_config.max_angle_deg;
     }
@@ -52,6 +58,13 @@ esp_err_t servo_driver_init(const servo_driver_config_t *config)
 
     s_servo_config = *config;
 
+    /*
+     * MCPWM 的基本组合：
+     * timer 负责产生周期；
+     * operator 把 timer 和输出逻辑连接起来；
+     * comparator 决定高电平持续多久；
+     * generator 绑定实际 GPIO 并产生波形。
+     */
     timer_config.group_id = 0;
     timer_config.clk_src = MCPWM_TIMER_CLK_SRC_DEFAULT;
     timer_config.resolution_hz = s_servo_config.timebase_resolution_hz;
@@ -91,6 +104,7 @@ esp_err_t servo_driver_init(const servo_driver_config_t *config)
         goto cleanup;
     }
 
+    /* 计数周期开始时把输出拉高。 */
     ret = mcpwm_generator_set_action_on_timer_event(
         s_generator,
         MCPWM_GEN_TIMER_EVENT_ACTION(
@@ -102,6 +116,7 @@ esp_err_t servo_driver_init(const servo_driver_config_t *config)
         goto cleanup;
     }
 
+    /* 计数到 comparator 值时把输出拉低，高电平宽度就等于 pulse_us。 */
     ret = mcpwm_generator_set_action_on_compare_event(
         s_generator,
         MCPWM_GEN_COMPARE_EVENT_ACTION(
@@ -136,6 +151,7 @@ esp_err_t servo_driver_init(const servo_driver_config_t *config)
     return ESP_OK;
 
 cleanup:
+    /* 初始化中途失败时，把已经创建的 MCPWM 资源释放掉。 */
     if (s_generator != NULL) {
         mcpwm_del_generator(s_generator);
         s_generator = NULL;
@@ -168,6 +184,7 @@ esp_err_t servo_driver_set_angle(uint32_t angle_deg)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* set_angle 的本质只是把角度换成脉宽，再更新 comparator。 */
     pulse_us = servo_driver_angle_to_pulse_us(angle_deg);
     ret = mcpwm_comparator_set_compare_value(s_comparator, pulse_us);
     if (ret != ESP_OK) {

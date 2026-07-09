@@ -24,6 +24,10 @@
 
 static const char *TAG = "posture_service";
 
+/*
+ * 这里把 JY61P 的串口参数组装成驱动配置。
+ * service 层不直接写 GPIO 编号，而是从 board_config.h 读取板级配置。
+ */
 static const jy61p_driver_config_t s_jy61p_driver_config = {
     .uart_port = BOARD_JY61P_UART_PORT,
     .tx_gpio = BOARD_JY61P_UART_TX_GPIO,
@@ -42,6 +46,10 @@ static const uint32_t s_jy61p_baud_candidates[] = {
     4800U,
 };
 
+/*
+ * s_latest_posture_data 是给其他模块读取的“最新姿态缓存”。
+ * 因为后台任务会写它，其他任务可能同时读它，所以用 portMUX_TYPE 做临界区保护。
+ */
 static posture_service_data_t s_latest_posture_data;
 static portMUX_TYPE s_posture_data_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_is_initialized = false;
@@ -58,6 +66,7 @@ static float s_zero_yaw_deg = 0.0f;
 
 static bool posture_service_is_driver_angle_fresh(const jy61p_driver_data_t *data)
 {
+    /* 传感器数据会带时间戳；太久没更新的角度不应该继续当作当前姿态。 */
     if ((data == NULL) || !data->has_angle_data || (data->angle_timestamp_us <= 0) || (data->timestamp_us <= 0)) {
         return false;
     }
@@ -80,6 +89,10 @@ static float posture_service_normalize_angle_deg(float angle_deg)
 
 static void posture_service_capture_zero_reference(const jy61p_driver_data_t *data)
 {
+    /*
+     * 上电后第一次拿到有效角度时，把它当作零点。
+     * 后续显示/控制用相对角度，用户摆放设备时就不需要绝对水平。
+     */
     if ((data == NULL) || !posture_service_is_driver_angle_fresh(data) || s_zero_reference_captured) {
         return;
     }
@@ -134,6 +147,10 @@ static void posture_service_try_next_baud(void)
     uint32_t next_baud_rate = 0U;
     esp_err_t ret = ESP_OK;
 
+    /*
+     * 有些 JY61P 模块出厂波特率不同。这里循环尝试常见波特率，
+     * 一旦收到合法数据帧，就在主循环里把 s_baud_is_locked 置为 true。
+     */
     s_current_baud_candidate_index = (s_current_baud_candidate_index + 1U) % baud_candidate_count;
     next_baud_rate = s_jy61p_baud_candidates[s_current_baud_candidate_index];
 
@@ -188,6 +205,11 @@ static void posture_service_task(void *pv_parameters)
 
     while (1) {
         jy61p_driver_data_t driver_data = { 0 };
+
+        /*
+         * 这是姿态服务的后台循环：阻塞等待一帧 JY61P 数据。
+         * timeout 不是错误，它只是表示这段时间没有新数据。
+         */
         esp_err_t ret = jy61p_driver_read(&driver_data, POSTURE_SERVICE_READ_TIMEOUT_MS);
         if (ret == ESP_ERR_TIMEOUT) {
             if ((xTaskGetTickCount() - last_timeout_log_tick) >=
@@ -247,6 +269,7 @@ static void posture_service_task(void *pv_parameters)
             continue;
         }
 
+        /* 更新共享缓存时进入临界区，避免其他任务读到一半新一半旧的数据。 */
         taskENTER_CRITICAL(&s_posture_data_lock);
         s_latest_posture_data.accel_x_g = driver_data.accel_x_g;
         s_latest_posture_data.accel_y_g = driver_data.accel_y_g;
@@ -314,6 +337,7 @@ esp_err_t posture_service_init(void)
     s_zero_pitch_deg = 0.0f;
     s_zero_yaw_deg = 0.0f;
 
+    /* init 阶段只做驱动初始化，不创建循环任务。 */
     ret = jy61p_driver_init(&s_jy61p_driver_config);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "jy61p_driver_init failed: %s", esp_err_to_name(ret));
@@ -341,6 +365,10 @@ esp_err_t posture_service_start(void)
         return ESP_OK;
     }
 
+    /*
+     * xTaskCreate 是 FreeRTOS 创建任务的 API。
+     * 从这里开始，posture_service_task() 会在后台独立循环运行。
+     */
     task_created = xTaskCreate(
         posture_service_task,
         POSTURE_SERVICE_TASK_NAME,
@@ -364,6 +392,7 @@ esp_err_t posture_service_get_data(posture_service_data_t *data)
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* 读取共享缓存也要进入临界区，和写入端成对保护。 */
     taskENTER_CRITICAL(&s_posture_data_lock);
     *data = s_latest_posture_data;
     taskEXIT_CRITICAL(&s_posture_data_lock);

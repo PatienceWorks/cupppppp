@@ -12,6 +12,12 @@
 - `hardware_wiring.md`：硬件接线说明
 - `toolchain.md`：本机工具链与构建入口说明
 
+具体模块的“自己写驱动、自己调用”开发流程文档已移动到项目根目录下的 `模块开发文档` 文件夹：
+
+- `模块开发文档/posture_service_development.md`
+- `模块开发文档/heart_rate_service_development.md`
+- `模块开发文档/posture_display_service_development.md`
+
 建议阅读顺序：
 
 1. `main.md`

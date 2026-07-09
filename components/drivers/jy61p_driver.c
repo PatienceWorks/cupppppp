@@ -7,10 +7,16 @@
 
 #include "esp_log.h"
 
+/*
+ * 这一层把 JY61P 设备动作封装成简单 API。
+ * 它不直接调用 ESP-IDF 的 uart_xxx 函数，而是通过 jy61p_port_esp32.c。
+ * 这样做的好处是：协议层、设备层、ESP32-S3 平台层职责清楚，调试时更容易定位问题。
+ */
 #define JY61P_COMMAND_DELAY_MS     20U
 
 static const char *TAG = "jy61p_driver";
 
+/* 驱动只管理一个 JY61P，所以这里用 static 全局状态保存配置和解析器。 */
 static jy61p_driver_config_t s_jy61p_driver_config;
 static jy61p_protocol_parser_t s_protocol_parser;
 static bool s_is_initialized = false;
@@ -26,6 +32,7 @@ static esp_err_t jy61p_driver_send_command(const uint8_t *command, size_t comman
 
 static esp_err_t jy61p_driver_write_register(uint8_t register_address, uint16_t register_value)
 {
+    /* JY61P 写寄存器命令固定 5 字节，具体格式由 protocol 层生成。 */
     uint8_t command[JY61P_PROTOCOL_COMMAND_LENGTH] = { 0 };
 
     if (jy61p_protocol_build_write_register_command(register_address, register_value, command) == 0U) {
@@ -53,9 +60,11 @@ esp_err_t jy61p_driver_init(const jy61p_driver_config_t *config)
         return ESP_OK;
     }
 
+    /* 保存配置，后续读写、切波特率都需要知道当前 UART 参数。 */
     s_jy61p_driver_config = *config;
     jy61p_protocol_parser_init(&s_protocol_parser);
 
+    /* driver config 转成 port config；port 层才真正接触 ESP-IDF UART API。 */
     port_config.uart_port = config->uart_port;
     port_config.tx_gpio = config->tx_gpio;
     port_config.rx_gpio = config->rx_gpio;
@@ -94,6 +103,10 @@ esp_err_t jy61p_driver_read(jy61p_driver_data_t *data, uint32_t timeout_ms)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /*
+     * UART 收到的是连续字节流，不一定刚好一次读到完整 11 字节。
+     * 所以这里不断读取一小段字节，再逐字节交给协议解析器拼帧。
+     */
     deadline_us = jy61p_port_esp32_get_time_us() + ((int64_t)timeout_ms * 1000LL);
     while (jy61p_port_esp32_get_time_us() <= deadline_us) {
         size_t bytes_read = 0U;
@@ -120,6 +133,7 @@ esp_err_t jy61p_driver_read(jy61p_driver_data_t *data, uint32_t timeout_ms)
             }
 
             *data = *latest_data;
+            /* 本次有效数据已经交给调用者，清掉标志位，等待下一帧新数据。 */
             jy61p_protocol_reset_data_valid(&s_protocol_parser);
             return ESP_OK;
         }
@@ -156,6 +170,7 @@ esp_err_t jy61p_driver_set_baud_rate(uint32_t baud_rate)
         return ret;
     }
 
+    /* 波特率改变后，旧缓冲区里的字节可能已经不完整，重新初始化解析状态更稳。 */
     s_jy61p_driver_config.baud_rate = baud_rate;
     jy61p_protocol_parser_init(&s_protocol_parser);
     ESP_LOGW(TAG, "JY61P UART baud changed to %" PRIu32, baud_rate);
@@ -175,6 +190,13 @@ esp_err_t jy61p_driver_configure_output_content(uint16_t output_mask)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /*
+     * JY61P 修改配置的常见顺序：
+     * 1. unlock 解锁寄存器写入；
+     * 2. 写目标寄存器；
+     * 3. save 保存到模块内部。
+     * 每步之间留一点延时，给模块固件处理命令。
+     */
     ret = jy61p_driver_write_register(JY61P_PROTOCOL_REGISTER_UNLOCK, JY61P_PROTOCOL_UNLOCK_VALUE);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "unlock command failed: %s", esp_err_to_name(ret));
@@ -226,6 +248,7 @@ esp_err_t jy61p_driver_read_register_block(uint8_t start_register, uint16_t valu
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* 读寄存器前先清输入缓冲，避免把之前的数据帧误当作寄存器响应。 */
     ret = jy61p_port_esp32_flush_input();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "jy61p_port_esp32_flush_input failed: %s", esp_err_to_name(ret));
@@ -257,6 +280,7 @@ esp_err_t jy61p_driver_read_register_block(uint8_t start_register, uint16_t valu
             continue;
         }
 
+        /* 寄存器响应也是字节流，这里手动找 0x55 头和 0x71 响应类型。 */
         if (frame_index == 0U) {
             if (byte == JY61P_PROTOCOL_FRAME_HEADER) {
                 frame[frame_index++] = byte;

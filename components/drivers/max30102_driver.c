@@ -8,6 +8,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+/*
+ * MAX30102 通过 I2C 寄存器控制。
+ * 写寄存器 = 发送“寄存器地址 + 数据”；
+ * 读寄存器 = 先写寄存器地址，再从同一个设备地址读回数据。
+ */
 #define MAX30102_INTERRUPT_STATUS_1         0x00U
 #define MAX30102_INTERRUPT_ENABLE_1         0x02U
 #define MAX30102_INTERRUPT_ENABLE_2         0x03U
@@ -38,6 +43,7 @@ static max30102_driver_config_t s_max30102_config;
 static bool s_is_initialized = false;
 static bool s_i2c_port_initialized[I2C_NUM_MAX] = { false };
 
+/* 向单个 8-bit 寄存器写 1 字节配置。 */
 static esp_err_t max30102_driver_write_register(uint8_t reg_addr, uint8_t value)
 {
     uint8_t write_buffer[2] = { reg_addr, value };
@@ -50,6 +56,7 @@ static esp_err_t max30102_driver_write_register(uint8_t reg_addr, uint8_t value)
         pdMS_TO_TICKS(100));
 }
 
+/* 读取单个 8-bit 寄存器，常用于检查芯片 ID 或状态位。 */
 static esp_err_t max30102_driver_read_register(uint8_t reg_addr, uint8_t *value)
 {
     if (value == NULL) {
@@ -66,6 +73,7 @@ static esp_err_t max30102_driver_read_register(uint8_t reg_addr, uint8_t *value)
         pdMS_TO_TICKS(100));
 }
 
+/* 连续读取多个寄存器/FIFO 字节，读取 FIFO 时比单字节更高效。 */
 static esp_err_t max30102_driver_read_registers(uint8_t reg_addr, uint8_t *buffer, size_t length)
 {
     if ((buffer == NULL) || (length == 0U)) {
@@ -84,6 +92,7 @@ static esp_err_t max30102_driver_read_registers(uint8_t reg_addr, uint8_t *buffe
 
 static esp_err_t max30102_driver_reset(void)
 {
+    /* 写 reset 位后，芯片会自动清零该位；循环等待它完成复位。 */
     esp_err_t ret = max30102_driver_write_register(MAX30102_MODE_CONFIG, MAX30102_RESET_MASK);
     uint8_t mode_config = 0U;
     uint32_t retry_count = 0U;
@@ -124,9 +133,11 @@ static esp_err_t max30102_driver_ensure_i2c_ready(const max30102_driver_config_t
     }
 
     if (s_i2c_port_initialized[config->i2c_port]) {
+        /* 同一条 I2C 总线可能已被其他驱动安装过，避免重复 install。 */
         return ESP_OK;
     }
 
+    /* ESP-IDF 旧版 I2C master 驱动：先配置引脚和频率，再 install 驱动。 */
     i2c_config.mode = I2C_MODE_MASTER;
     i2c_config.sda_io_num = config->sda_gpio;
     i2c_config.scl_io_num = config->scl_gpio;
@@ -164,6 +175,10 @@ static esp_err_t max30102_driver_configure_sensor(void)
 {
     esp_err_t ret = ESP_OK;
 
+    /*
+     * 这里写入的是一组适合心率采样的基础配置：
+     * 关闭中断、清 FIFO、开启 SpO2 模式、配置采样率/ADC 范围/LED 电流。
+     */
     ret = max30102_driver_write_register(MAX30102_INTERRUPT_ENABLE_1, 0x00U);
     if (ret != ESP_OK) {
         return ret;
@@ -233,6 +248,7 @@ esp_err_t max30102_driver_init(const max30102_driver_config_t *config)
 
     s_max30102_config = *config;
 
+    /* 初始化 I2C 总线后，后面的所有寄存器读写才能工作。 */
     ret = max30102_driver_ensure_i2c_ready(config);
     if (ret != ESP_OK) {
         return ret;
@@ -244,6 +260,7 @@ esp_err_t max30102_driver_init(const max30102_driver_config_t *config)
         return ret;
     }
 
+    /* PART_ID 是确认“线上真的接了 MAX30102”的最直接办法。 */
     ret = max30102_driver_read_register(MAX30102_PART_ID, &part_id);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "read part id failed: %s", esp_err_to_name(ret));
@@ -281,6 +298,10 @@ esp_err_t max30102_driver_flush_fifo(void)
 {
     esp_err_t ret = ESP_OK;
 
+    /*
+     * FIFO 有写指针、读指针和溢出计数器。
+     * 三个都清零后，新读到的数据就是清空之后产生的新样本。
+     */
     if (!s_is_initialized && (s_max30102_config.device_address == 0U)) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -327,6 +348,10 @@ esp_err_t max30102_driver_read_samples(
 
     *sample_count = 0U;
 
+    /*
+     * FIFO_WRITE_POINTER 和 FIFO_READ_POINTER 的差值代表还没读走的样本数。
+     * MAX30102 FIFO 指针只有 5 bit，所以用 0x1F 做环形缓冲取模。
+     */
     ret = max30102_driver_read_registers(MAX30102_FIFO_WRITE_POINTER, pointer_buffer, sizeof(pointer_buffer));
     if (ret != ESP_OK) {
         return ret;
@@ -345,6 +370,7 @@ esp_err_t max30102_driver_read_samples(
         samples_to_read = MAX30102_MAX_BATCH_SAMPLES;
     }
 
+    /* 每个样本 6 字节：红光 3 字节 + 红外 3 字节，实际有效位是 18 bit。 */
     ret = max30102_driver_read_registers(
         MAX30102_FIFO_DATA,
         raw_buffer,
@@ -357,6 +383,7 @@ esp_err_t max30102_driver_read_samples(
     sample_timestamp_us = batch_end_timestamp_us -
         ((int64_t)(samples_to_read - 1U) * MAX30102_SAMPLE_PERIOD_US);
 
+    /* 把大端排列的 18-bit ADC 数据拼成 uint32_t，方便 service 层做滤波。 */
     for (index = 0U; index < samples_to_read; index++) {
         size_t offset = index * MAX30102_BYTES_PER_SAMPLE;
         samples[index].red_value =
